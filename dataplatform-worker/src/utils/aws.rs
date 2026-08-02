@@ -14,9 +14,9 @@ use aws_sdk_s3::Client;
 use bytes::Bytes;
 use datafusion::parquet::arrow::ParquetRecordBatchStreamBuilder;
 use datafusion::prelude::*;
+use futures::stream::{self, StreamExt};
 use futures::TryStreamExt;
 use tokio::io::AsyncReadExt;
-use tokio::sync::Semaphore;
 
 pub async fn get_aws_object(
     client: Arc<Client>,
@@ -98,62 +98,46 @@ pub async fn read_file(
         })
         .await
     } else {
-        // Large file: parallel download of chunks
-        let mut ranges = vec![];
-        for start in (0..size).step_by(CHUNK_SIZE as usize) {
-            let end = (start + CHUNK_SIZE - 1).min(size - 1);
-            ranges.push((start, end));
-        }
+        // Large file: up to CHUNKS_WORKERS ranged GETs at once; results in offset order
+        let ranges: Vec<(u64, u64)> = (0..size)
+            .step_by(CHUNK_SIZE as usize)
+            .map(|start| {
+                let end = (start + CHUNK_SIZE - 1).min(size - 1);
+                (start, end)
+            })
+            .collect();
 
-        let semaphore = Arc::new(Semaphore::new(CHUNKS_WORKERS));
-        let mut tasks = vec![];
-        let ranges_len = ranges.clone().len();
+        let mut chunk_stream = stream::iter(ranges)
+            .map(|(start, end)| {
+                let client = client.clone();
+                let bucket = bucket.clone();
+                let key = key.clone();
+                async move {
+                    retry(|| {
+                        let client = client.clone();
+                        let bucket = bucket.clone();
+                        let key = key.clone();
+                        async move {
+                            let range = format!("bytes={start}-{end}");
+                            let out = client
+                                .get_object()
+                                .bucket(&bucket)
+                                .key(&key)
+                                .range(range)
+                                .send()
+                                .await?;
+                            let bytes = out.body.collect().await?.into_bytes();
+                            Ok::<Bytes, WorkerError>(bytes)
+                        }
+                    })
+                    .await
+                }
+            })
+            .buffered(CHUNKS_WORKERS);
 
-        for (i, (start, end)) in ranges.into_iter().enumerate() {
-            let client = client.clone();
-            let bucket = bucket.clone();
-            let key = key.clone();
-            let permit = semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|e| WorkerError::UnexpectedError(e.into()))?;
-
-            tasks.push(tokio::spawn(async move {
-                let _permit = permit;
-                retry(|| {
-                    let client = client.clone();
-                    let bucket = bucket.clone();
-                    let key = key.clone();
-                    async move {
-                        let range = format!("bytes={}-{}", start, end);
-                        let out = client
-                            .get_object()
-                            .bucket(&bucket)
-                            .key(&key)
-                            .range(range)
-                            .send()
-                            .await?;
-                        let bytes = out.body.collect().await?.into_bytes();
-                        Ok::<(usize, Bytes), WorkerError>((i, bytes))
-                    }
-                })
-                .await
-            }));
-        }
-
-        let mut results = vec![Bytes::new(); ranges_len];
-        for task in tasks {
-            let (i, chunk) = task
-                .await
-                .map_err(|e| WorkerError::UnexpectedError(e.into()))?
-                .map_err(|e| WorkerError::UnexpectedError(e.into()))?;
-            results[i] = chunk;
-        }
-
-        let total_size: usize = results.iter().map(|b| b.len()).sum();
-        let mut buf = Vec::with_capacity(total_size);
-        for chunk in results {
+        let mut buf = Vec::with_capacity(size as usize);
+        while let Some(result) = chunk_stream.next().await {
+            let chunk = result?;
             buf.extend_from_slice(&chunk);
         }
         Ok(buf)
